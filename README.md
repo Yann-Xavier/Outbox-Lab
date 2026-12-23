@@ -7,8 +7,15 @@ Este laboratório demonstra o padrão **Transactional Outbox** com Python e SQLi
 ## Como funciona
 
 1. `record()` insere o evento em `events` e a entrega pendente em `outbox`. Se a segunda gravação falhar, a transação desfaz a primeira.
-2. `dispatch()` busca entregas pendentes e chama o receptor com o ID do evento.
-3. Se o receptor retornar com sucesso, o worker marca a entrega como concluída. Se a chamada falhar, a entrega continua pendente para uma nova execução.
+2. `dispatch()` consulta as pendências no início da execução e tenta cada uma uma vez. Eventos novos ficam para a próxima chamada.
+3. O receptor confirma com `True` ou, por compatibilidade, com `None` (inclui funções sem retorno explícito). Qualquer outro retorno, inclusive `False`, gera `ValueError`. O adaptador deve lançar uma exceção quando o resultado for incerto.
+4. Se o receptor falhar, a entrega fica pendente. O worker continua com os eventos independentes, confirma cada sucesso separadamente e relança a primeira exceção ao final. Um erro do próprio banco interrompe a execução.
+
+## Mudanças na v1.1
+
+Use Python 3.11 ou superior e um banco em arquivo local. O ID deve ser uma string com pelo menos um caractere que não seja espaço em branco. Bancos existentes não são recriados. IDs inválidos antigos ficam pendentes para inspeção, sem envio.
+
+O worker reserva um arquivo SQLite auxiliar ao lado do banco, com sufixo `.dispatch.sqlite`. Se outro despacho já o reservou, a chamada concorrente retorna sem enviar. O fechamento da conexão libera a reserva, mesmo se o arquivo continuar no disco. Não remova o arquivo durante o uso. Todos os workers devem usar o mesmo caminho e ter permissão de escrita na pasta.
 
 ## Como executar
 
@@ -23,6 +30,14 @@ python -m unittest -v
 | Interrupção antes do envio | Uma nova conexão encontra o registro pendente no SQLite. Depois da confirmação, outro despacho não reenvia o evento. |
 | Confirmação perdida após o recebimento | O mesmo ID é enviado duas vezes. O receptor simulado registra um único efeito em memória. |
 | Falha ao gravar a outbox | O banco desfaz a gravação do evento. |
+| ID inválido | Nenhuma gravação nova. Um ID nulo legado não é enviado nem apagado. |
+| Retorno inválido | A entrega permanece pendente até uma confirmação válida. |
+| Timeout persistente de A | B é entregue uma vez enquanto A permanece pendente. |
+| Despachos sobrepostos | Um despacho reentrante ou em outro processo não reenvia A. O segundo processo ainda pode registrar B. |
+
+## v1.1 in English
+
+Run `python -m unittest -v` with Python 3.11+ on a local filesystem. Use nonblank string IDs. The sender must return `True` or `None` on success and raise on uncertainty. Other results count as errors. Independent events proceed before the first delivery error is raised. A sibling `.dispatch.sqlite` file serializes dispatchers sharing the same path. Overlapping runs skip the batch. Lost acknowledgements can still cause repeat deliveries, so the receiver must deduplicate durably.
 
 ## Escopo
 
