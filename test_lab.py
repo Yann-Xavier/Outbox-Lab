@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 def run_and_crash(code, *args):
     """Run code in a new process that ends with os._exit, without cleanup."""
     script = f"import os, sys\nsys.path.insert(0, {str(HERE)!r})\n{code}\nos._exit(1)\n"
-    subprocess.run([sys.executable, "-c", script, *map(str, args)], check=False)
+    subprocess.run([sys.executable, "-B", "-c", script, *map(str, args)], check=False, timeout=15)
 
 
 class OutboxTest(unittest.TestCase):
@@ -36,7 +36,7 @@ class OutboxTest(unittest.TestCase):
             "from lab import record\nrecord(sys.argv[1], 'event-1')", self.path
         )
         sent = []
-        self.assertEqual(dispatch(self.path, sent.append), [])
+        dispatch(self.path, sent.append)
         dispatch(self.path, sent.append)
         self.assertEqual(sent, ["event-1"])
 
@@ -70,26 +70,107 @@ class OutboxTest(unittest.TestCase):
             if len(attempts) == 1:
                 raise TimeoutError("resposta perdida após o recebimento")
 
-        self.assertEqual(dispatch(self.path, receive), ["event-1"])
+        with self.assertRaises(TimeoutError):
+            dispatch(self.path, receive)
         self.assertEqual(self.delivered("event-1"), 0)
-        self.assertEqual(dispatch(self.path, receive), [])
+        dispatch(self.path, receive)
         # O outbox não deduplica: o receptor recebe o mesmo ID duas vezes.
         self.assertEqual(attempts, ["event-1", "event-1"])
         self.assertEqual(self.delivered("event-1"), 1)
 
-    def test_failure_does_not_block_other_events(self):
-        for event_id in ("event-1", "event-2", "event-3"):
-            record(self.path, event_id)
+    def test_invalid_ids_leave_both_tables_empty(self):
+        for invalid in (None, "", "   ", 42):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                record(self.path, invalid)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT * FROM events").fetchall(), [])
+            self.assertEqual(db.execute("SELECT * FROM outbox").fetchall(), [])
+
+    def test_rejection_stays_pending_until_confirmed(self):
+        record(self.path, "A")
+        with self.assertRaises(ValueError):
+            dispatch(self.path, lambda _: False)
+        with self.assertRaises(ValueError):
+            dispatch(self.path, lambda _: "ok")
+        confirmed = []
+
+        def accept(event):
+            confirmed.append(event)
+            return True
+
+        dispatch(self.path, accept)
+        dispatch(self.path, accept)
+        self.assertEqual(confirmed, ["A"])
+
+    def test_persistent_timeout_does_not_starve_later_events(self):
+        record(self.path, "A")
+        record(self.path, "B")
+        attempts = []
+
+        def receive(event):
+            attempts.append(event)
+            if event == "A":
+                raise TimeoutError("A unavailable")
+
+        for _ in range(3):
+            with self.assertRaisesRegex(TimeoutError, "A unavailable"):
+                dispatch(self.path, receive)
+        self.assertEqual(attempts.count("A"), 3)
+        self.assertEqual(attempts.count("B"), 1)
+        pending = []
+        dispatch(self.path, pending.append)
+        self.assertEqual(pending, ["A"])
+
+    def test_overlapping_dispatch_cannot_send_the_same_event(self):
+        record(self.path, "A")
         sent = []
 
-        def send(event_id):
-            if event_id == "event-1":
-                raise TimeoutError("receptor indisponível")
-            sent.append(event_id)
+        def receive(event):
+            sent.append(event)
+            dispatch(self.path, sent.append)
 
-        self.assertEqual(dispatch(self.path, send), ["event-1"])
-        self.assertEqual(sent, ["event-2", "event-3"])
-        self.assertEqual(self.delivered("event-1"), 0)
+        dispatch(self.path, receive)
+        self.assertEqual(sent, ["A"])
+
+    def test_other_process_skips_dispatch_but_can_record(self):
+        record(self.path, "A")
+        child = """
+import sys
+from lab import dispatch, record
+record(sys.argv[1], "B")
+dispatch(sys.argv[1], print)
+"""
+
+        def receive(event):
+            self.assertEqual(event, "A")
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", child, str(self.path)],
+                cwd=Path(__file__).parent, capture_output=True, timeout=15, check=True,
+            )
+            self.assertEqual(result.stdout, b"")
+
+        dispatch(self.path, receive)
+        sent = []
+        dispatch(self.path, sent.append)
+        self.assertEqual(sent, ["B"])
+
+    def test_legacy_null_id_is_not_sent_or_deleted(self):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.executescript("""
+                DROP TABLE outbox;
+                CREATE TABLE outbox (id TEXT PRIMARY KEY, delivered INTEGER DEFAULT 0);
+                INSERT INTO outbox (id) VALUES (NULL);
+            """)
+        initialize(self.path)
+        record(self.path, "B")
+        sent = []
+        with self.assertRaises(ValueError):
+            dispatch(self.path, sent.append)
+        self.assertEqual(sent, ["B"])
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute(
+                "SELECT id FROM outbox WHERE delivered = 0"
+            ).fetchall(), [(None,)])
 
     def test_event_rolls_back_if_outbox_write_fails(self):
         with closing(sqlite3.connect(self.path)) as db, db:
