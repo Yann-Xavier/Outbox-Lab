@@ -1,4 +1,5 @@
 import math
+import multiprocessing
 import random
 import sqlite3
 import time
@@ -129,6 +130,37 @@ class _Policy:
         if not 0 <= sample <= 1:
             raise ValueError("jitter must return a value between 0 and 1")
         return clock() + delay * (0.5 + 0.5 * sample)
+
+
+def _run_batch(path, send, options, completed):
+    try:
+        dispatch(path, send, **options)
+    except Exception:
+        # Keep adapter errors (possibly sensitive) out of the child traceback.
+        raise SystemExit(1) from None
+    completed.value = True
+
+
+def supervise(path, send, *, timeout, **options):
+    """Run dispatch in a disposable process with a batch deadline in seconds."""
+    if type(timeout) not in (int, float) or not 0 < timeout < math.inf:
+        raise ValueError("timeout must be positive and finite")
+    ctx = multiprocessing.get_context("spawn")
+    # An adapter can exit with code zero before dispatch returns.
+    completed = ctx.RawValue("b", False)
+    child = ctx.Process(target=_run_batch, args=(path, send, options, completed))
+    child.start()
+    try:
+        child.join(timeout)
+        if child.exitcode is None:
+            raise TimeoutError("batch deadline exceeded, check delivery state")
+        if child.exitcode != 0 or not completed.value:
+            raise RuntimeError(f"worker stopped before completion (exit {child.exitcode})")
+    finally:
+        if child.is_alive():
+            child.kill()
+        child.join()
+        child.close()
 
 
 def dispatch(path, send, *, max_attempts=3, base_delay=1, max_delay=60,

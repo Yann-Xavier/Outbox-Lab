@@ -1,4 +1,4 @@
-# Outbox Lab v1.3
+# Outbox Lab v1.4
 
 [Português](README.md)
 
@@ -97,6 +97,45 @@ The first line shows `[] ['A']`. The worker made no calls and A still needs revi
 Use a trusted destination database per integration and never reuse event IDs. The operator selects the file. The lab does not authenticate the operator or verify that they selected the right destination. In `receive()`, the row in `tickets` is the ticket. Its primary key prevents duplicates even after reopening the file. This guarantee does not extend to external API calls.
 
 Run `SELECT event_id, attempt, action, created_at FROM history ORDER BY rowid`. Each change and its history entry share a transaction. A crash during delivery can leave `sending` as the last entry. Use synthetic IDs and protect local files.
+
+## What if the worker stops halfway through a batch?
+
+In v1.4, `dispatch()` still has no deadline of its own. A stalled send holds the lock while the process stays alive. To limit the wait, run the batch with `supervise()`. The supervisor starts a separate process. If the deadline expires, it kills the child, waits for it to exit and raises `TimeoutError`.
+
+Run `python -m unittest -v test_supervisor` from the project root. The tests simulate a crash and a stalled send after the receiver saves B but before the worker records the acknowledgment.
+
+| Event | After interruption | On the next run |
+| --- | --- | --- |
+| A | Delivery confirmed | The worker skips A. |
+| B | Outcome `unknown`, no scheduled retry | B stays under review. The operator confirms delivery by checking the receiver. |
+| C | No attempts | The worker sends C. |
+
+The stall test allows five seconds for the batch. Review raises `WorkerBusy` while the worker holds the lock. Once the process exits, review works again without deleting the lock file. If the interruption happens before the receiver saves B, missing evidence leaves the delivery open for review.
+
+To run a supervised batch, save the example as `batch.py` and run `python batch.py`. It prints `[]` because the receiver acknowledges every delivery.
+
+```python
+from functools import partial
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from lab import initialize, pending_review, receive, record, supervise
+
+if __name__ == "__main__":
+    with TemporaryDirectory() as folder:
+        src = Path(folder) / "sender.sqlite"
+        dst = Path(folder) / "receiver.sqlite"
+        initialize(src)
+        for key in "ABC":
+            record(src, key)
+        supervise(src, partial(receive, dst), timeout=15)
+        print(pending_review(src))
+```
+
+The deadline in seconds starts after `start()` and covers the entire batch, including child initialization. Use importable functions and arguments that work with `spawn` serialization. In-memory changes stay in the child. If another batch holds the lock, dispatch returns without sending.
+
+A send failure reported by the child or an early exit raises `RuntimeError` in the supervisor. Check the database for pending work. The deadline cannot cancel a remote operation. Set timeouts in the adapter as well. Supervision covers only the direct child and depends on the supervisor staying alive and the operating system terminating the child.
+
+Upgrading from v1.3 requires no schema changes. See the [supervisor tests](test_supervisor.py).
 
 ## Upgrade and limits
 

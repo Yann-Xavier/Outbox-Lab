@@ -1,4 +1,4 @@
-# Outbox Lab v1.3
+# Outbox Lab v1.4
 
 [English](README.en.md)
 
@@ -97,6 +97,45 @@ A primeira linha mostra `[] ['A']`. O worker não chamou o receptor e A continua
 Use um banco de destino confiável por integração e IDs únicos que nunca sejam reutilizados. O operador escolhe o arquivo. O laboratório não autentica o operador nem verifica se ele escolheu o destino certo. Em `receive()`, a própria linha em `tickets` representa o chamado. A chave primária evita duplicatas mesmo após reabrir o arquivo. Essa proteção não abrange efeitos em APIs externas.
 
 Consulte `SELECT event_id, attempt, action, created_at FROM history ORDER BY rowid`. Cada alteração e seu registro compartilham uma transação. Se o processo cair durante o envio, o último registro pode ser `sending`. Guarde apenas IDs fictícios e proteja os arquivos locais.
+
+## O que acontece se o worker parar no meio do lote?
+
+A v1.4 mantém `dispatch()` sem prazo próprio. Se o envio ficar preso, o processo mantém a trava. Para limitar a espera, rode o lote com `supervise()`. O supervisor inicia um processo separado. Se o prazo vencer, ele encerra o filho, aguarda sua saída e sinaliza `TimeoutError`.
+
+Execute `python -m unittest -v test_supervisor` na raiz. Os testes simulam a queda e a espera sem resposta depois que o destino grava B, antes da confirmação.
+
+| Evento | Após a interrupção | Na próxima execução |
+| --- | --- | --- |
+| A | Entrega confirmada | O worker pula A. |
+| B | Resultado `unknown`, sem reenvio agendado | B fica em revisão. O operador confirma a entrega consultando o destino. |
+| C | Nenhuma tentativa | O worker envia C. |
+
+O teste de espera usa cinco segundos para o lote. Enquanto o worker está ativo, a revisão retorna `WorkerBusy`. Após o encerramento, a revisão volta a funcionar sem apagar o arquivo de trava. Se a interrupção ocorrer antes de o destino registrar B, a falta de evidência mantém a pendência aberta.
+
+Para executar um lote supervisionado, salve o exemplo em `batch.py` e rode `python batch.py`. O exemplo imprime `[]` porque o receptor confirma as entregas.
+
+```python
+from functools import partial
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from lab import initialize, pending_review, receive, record, supervise
+
+if __name__ == "__main__":
+    with TemporaryDirectory() as folder:
+        src = Path(folder) / "sender.sqlite"
+        dst = Path(folder) / "receiver.sqlite"
+        initialize(src)
+        for key in "ABC":
+            record(src, key)
+        supervise(src, partial(receive, dst), timeout=15)
+        print(pending_review(src))
+```
+
+O prazo em segundos começa após `start()` e vale para o lote inteiro, inclusive a inicialização do filho. Use funções importáveis e argumentos serializáveis com `spawn`. Alterações na memória do filho ficam no filho. Se outro lote já detém a trava, o despacho retorna sem enviar.
+
+Uma falha de envio relatada pelo filho ou uma saída prematura gera `RuntimeError` no supervisor. Consulte o banco para identificar o que ficou pendente. O prazo não cancela uma operação remota. Configure também o timeout do adaptador. A supervisão cobre apenas o filho direto e depende de o supervisor permanecer ativo e de o sistema operacional encerrar o filho.
+
+A atualização da v1.3 dispensa mudanças no banco. Veja os [testes de supervisão](test_supervisor.py).
 
 ## Atualização e limites
 
