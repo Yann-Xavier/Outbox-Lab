@@ -6,7 +6,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
-from lab import dispatch, initialize, record
+from lab import dispatch, initialize, pending_review, record
 
 HERE = Path(__file__).resolve().parent
 
@@ -60,6 +60,7 @@ class OutboxTest(unittest.TestCase):
         sent = []
         dispatch(self.path, sent.append, idempotent=True)
         self.assertEqual(sent, [])
+        self.assertEqual(pending_review(self.path), ["event-1"])
 
     def test_delivery_can_repeat_if_confirmation_is_lost(self):
         record(self.path, "event-1")

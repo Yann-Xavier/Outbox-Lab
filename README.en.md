@@ -1,4 +1,4 @@
-# Outbox Lab v1.2
+# Outbox Lab v1.3
 
 [Português](README.md)
 
@@ -59,16 +59,55 @@ with TemporaryDirectory() as folder:
 
 B succeeds once at time 100. A fails at 100, 104 and 112. At 101 the retry is not due yet. After the third attempt, A remains undelivered with `delivered=0` and `next_attempt_at=NULL`. No further attempt is scheduled.
 
+## Review after a lost acknowledgement
+
+Save this example as `review.py` and run `python review.py`. The receiver saves the ticket before the timeout. The next run simulates service recovery.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from lab import confirm, dispatch, initialize, pending_review, receive, record
+
+with TemporaryDirectory() as folder:
+    src = Path(folder) / "sender.sqlite"
+    dst = Path(folder) / "receiver.sqlite"
+    initialize(src)
+    record(src, "A")
+
+    def lost_ack(key):
+        receive(dst, key)
+        raise TimeoutError()
+
+    try:
+        dispatch(src, lost_ack)
+    except TimeoutError:
+        pass
+    calls = []
+    dispatch(src, calls.append, idempotent=True)
+    print(calls, pending_review(src))
+    print(confirm(src, "A", dst), pending_review(src))
+```
+
+The first line shows `[] ['A']`. The worker made no calls and A still needs review. The second shows `True []`. The operator confirmed delivery by checking the ticket at the destination.
+
+`pending_review()` lists unconfirmed deliveries with no scheduled retry, including interrupted attempts. During a batch or another review, both review functions raise `WorkerBusy`. Try again when the operation finishes. The lock covers the whole batch.
+
+`confirm()` opens the destination read-only. It returns `False` if the ticket is missing or the delivery is outside review. An inaccessible database or missing table raises a SQLite error. None of these outcomes triggers a resend.
+
+Use a trusted destination database per integration and never reuse event IDs. The operator selects the file. The lab does not authenticate the operator or verify that they selected the right destination. In `receive()`, the row in `tickets` is the ticket. Its primary key prevents duplicates even after reopening the file. This guarantee does not extend to external API calls.
+
+Run `SELECT event_id, attempt, action, created_at FROM history ORDER BY rowid`. Each change and its history entry share a transaction. A crash during delivery can leave `sending` as the last entry. Use synthetic IDs and protect local files.
+
 ## Upgrade and limits
 
 Stop old workers, back up the database and review pending v1.1 events before resuming delivery. Run `initialize(path)` before the first dispatch. The migration keeps existing rows and starts counters at zero because v1.1 did not track attempts. Old pending events are immediately eligible, even if an earlier acknowledgement was lost. Invalid legacy IDs are preserved and rejected.
 
 The worker records each attempt before sending. If it stops mid-attempt, the outcome stays unknown with no scheduled retry. `last_error` stores a category without the exception message. `next_attempt_at` uses Unix seconds. After a batch, find unscheduled pending events with `SELECT id, attempts, last_error FROM outbox WHERE delivered = 0 AND next_attempt_at IS NULL`.
 
-A sibling `.dispatch.sqlite` file prevents simultaneous dispatches at the same local path. Leave it in place while workers run. An overlapping call returns without sending. The receiver is simulated. The lab does not implement external reconciliation, human review or durable receiver-side deduplication.
+To upgrade from v1.2, stop workers, back up the database and run `initialize(path)`. Existing attempts and deadlines survive the upgrade. History starts with v1.3. Keep the `.dispatch.sqlite` lock file in place during use. An overlapping dispatch returns without sending.
 
-[test_lab.py](test_lab.py) and [test_retries.py](test_retries.py) cover transactions, redelivery, cross-process locking, migration, interruption, real process crashes and retry timing. [Webhook Lab](https://github.com/Yann-Xavier/webhook-lab) explores duplicate events on the receiving side.
+[test_review.py](test_review.py) covers review, concurrency, migration and redelivery. [test_lab.py](test_lab.py) and [test_retries.py](test_retries.py) cover transactions, redelivery, cross-process locking, migration, interruption, real process crashes and retry timing. [Webhook Lab](https://github.com/Yann-Xavier/webhook-lab) explores duplicate events on the receiving side.
 
 ## Data and privacy
 
-Use synthetic data only. The database stores each event ID, the attempt count, the last error category and the next due time, with no payload and no exception message. Tests create databases in temporary folders and remove them afterwards. Databases created outside the tests are not deleted automatically: to remove the data, stop the workers and delete the database and the `.dispatch.sqlite` file next to it. `*.sqlite` and `*.sqlite3` files are listed in `.gitignore`.
+Use synthetic data only. The sender database stores each event ID, the attempt count, the last error category, the next due time and, in `history`, every action with a timestamp, with no payload and no exception message. The receiver database used by `receive()` stores only IDs in `tickets`. History has no automatic retention and grows with every attempt. Tests create databases in temporary folders and remove them afterwards. To remove data created outside the tests, stop the workers and delete the sender database, the `.dispatch.sqlite` file next to it and the receiver database. `*.sqlite` and `*.sqlite3` files are listed in `.gitignore`.

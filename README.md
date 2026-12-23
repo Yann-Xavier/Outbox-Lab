@@ -1,4 +1,4 @@
-# Outbox Lab v1.2
+# Outbox Lab v1.3
 
 [English](README.en.md)
 
@@ -59,16 +59,55 @@ with TemporaryDirectory() as folder:
 
 B é entregue uma vez no instante 100. A falha em 100, 104 e 112. Em 101 ainda é cedo para repetir. Depois da terceira tentativa, A permanece com `delivered=0` e `next_attempt_at=NULL`, sem novo envio agendado.
 
+## Revisão após perda de confirmação
+
+Salve o exemplo como `review.py` e execute `python review.py`. O receptor grava o chamado antes do timeout. A segunda execução simula a volta do serviço.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from lab import confirm, dispatch, initialize, pending_review, receive, record
+
+with TemporaryDirectory() as folder:
+    src = Path(folder) / "sender.sqlite"
+    dst = Path(folder) / "receiver.sqlite"
+    initialize(src)
+    record(src, "A")
+
+    def lost_ack(key):
+        receive(dst, key)
+        raise TimeoutError()
+
+    try:
+        dispatch(src, lost_ack)
+    except TimeoutError:
+        pass
+    calls = []
+    dispatch(src, calls.append, idempotent=True)
+    print(calls, pending_review(src))
+    print(confirm(src, "A", dst), pending_review(src))
+```
+
+A primeira linha mostra `[] ['A']`. O worker não chamou o receptor e A continua em revisão. A segunda mostra `True []`. O operador confirmou a entrega consultando o chamado no destino.
+
+`pending_review()` lista entregas sem confirmação e sem nova tentativa agendada, inclusive após uma interrupção. Se o lote ou outra revisão estiver em andamento, a consulta e a confirmação lançam `WorkerBusy`. Tente novamente após o término. O bloqueio abrange o lote inteiro.
+
+`confirm()` abre o destino em modo de leitura. Retorna `False` se faltar o chamado ou se a entrega não estiver em revisão. Se o banco estiver inacessível ou sem a tabela, a consulta gera um erro do SQLite. Nenhum desses caminhos autoriza reenvio.
+
+Use um banco de destino confiável por integração e IDs únicos que nunca sejam reutilizados. O operador escolhe o arquivo. O laboratório não autentica o operador nem verifica se ele escolheu o destino certo. Em `receive()`, a própria linha em `tickets` representa o chamado. A chave primária evita duplicatas mesmo após reabrir o arquivo. Essa proteção não abrange efeitos em APIs externas.
+
+Consulte `SELECT event_id, attempt, action, created_at FROM history ORDER BY rowid`. Cada alteração e seu registro compartilham uma transação. Se o processo cair durante o envio, o último registro pode ser `sending`. Guarde apenas IDs fictícios e proteja os arquivos locais.
+
 ## Atualização e limites
 
 Pare os workers antigos, faça uma cópia do banco e confira as pendências da v1.1 antes de retomar os envios. Execute `initialize(path)` antes do primeiro despacho. A migração mantém os registros e começa a contagem em zero porque a versão anterior não guardava tentativas. Pendências antigas ficam elegíveis imediatamente, mesmo quando a confirmação anterior pode ter se perdido. IDs inválidos antigos são preservados e recusados.
 
 O worker grava a tentativa antes de enviar. Se o processo parar nesse intervalo, o evento fica com resultado desconhecido e sem agendamento. `last_error` guarda a categoria, sem a mensagem original. `next_attempt_at` usa segundos Unix. Para localizar pendências sem agendamento após o lote, consulte `SELECT id, attempts, last_error FROM outbox WHERE delivered = 0 AND next_attempt_at IS NULL`.
 
-O arquivo auxiliar `.dispatch.sqlite` impede dois despachos simultâneos no mesmo caminho local. Não o remova durante o uso. Uma execução sobreposta retorna sem enviar. O receptor é simulado. O laboratório não implementa reconciliação externa, revisão humana nem deduplicação durável no destino.
+Na v1.2, pare os workers, faça backup e rode `initialize(path)`. A atualização preserva as tentativas e os prazos. O histórico começa na v1.3. Mantenha o arquivo auxiliar `.dispatch.sqlite` enquanto o laboratório estiver em uso. Um despacho sobreposto retorna sem enviar.
 
-Os testes em [test_lab.py](test_lab.py) e [test_retries.py](test_retries.py) cobrem transação, reentrega, concorrência entre processos, migração, interrupção, queda real do processo e prazos. O [Webhook Lab](https://github.com/Yann-Xavier/webhook-lab) explora a recepção de eventos duplicados.
+[test_review.py](test_review.py) cobre revisão, concorrência, migração e reentrega. Os testes em [test_lab.py](test_lab.py) e [test_retries.py](test_retries.py) cobrem transação, reentrega, concorrência entre processos, migração, interrupção, queda real do processo e prazos. O [Webhook Lab](https://github.com/Yann-Xavier/webhook-lab) explora a recepção de eventos duplicados.
 
 ## Dados e privacidade
 
-Use apenas dados sintéticos. O banco guarda o ID de cada evento, o número de tentativas, a categoria do último erro e o próximo prazo, sem payload e sem a mensagem das exceções. Os testes criam os bancos em pastas temporárias e as removem ao final. Bancos criados fora dos testes não são apagados automaticamente: para apagar os dados, pare os workers e remova o banco e o arquivo `.dispatch.sqlite` ao lado dele. Os arquivos `*.sqlite` e `*.sqlite3` estão no `.gitignore`.
+Use apenas dados sintéticos. O banco do emissor guarda o ID de cada evento, o número de tentativas, a categoria do último erro, o próximo prazo e, em `history`, cada ação com data e hora, sem payload e sem a mensagem das exceções. O banco do receptor usado por `receive()` guarda só os IDs em `tickets`. O histórico não tem retenção automática e cresce a cada tentativa. Os testes criam os bancos em pastas temporárias e as removem ao final. Para apagar os dados criados fora dos testes, pare os workers e remova o banco do emissor, o arquivo `.dispatch.sqlite` ao lado dele e o banco do receptor. Os arquivos `*.sqlite` e `*.sqlite3` estão no `.gitignore`.
