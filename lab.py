@@ -2,7 +2,7 @@ import math
 import random
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +18,10 @@ class PermanentError(Exception):
 def initialize(path):
     with closing(sqlite3.connect(path)) as db, db:
         db.executescript("""
+            CREATE TABLE IF NOT EXISTS history (
+                event_id TEXT NOT NULL, attempt INTEGER NOT NULL, action TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
             CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY NOT NULL);
             CREATE TABLE IF NOT EXISTS outbox (
                 id TEXT PRIMARY KEY NOT NULL, delivered INTEGER NOT NULL DEFAULT 0
@@ -44,6 +48,53 @@ def record(path, event_id):
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("INSERT INTO events VALUES (?)", (event_id,))
         db.execute("INSERT INTO outbox (id) VALUES (?)", (event_id,))
+        _log(db, event_id, "recorded")
+
+
+def _log(db, event_id, action):
+    db.execute(
+        """INSERT INTO history(event_id, attempt, action)
+           SELECT id, attempts, ? FROM outbox WHERE id = ?""", (action, event_id)
+    )
+
+
+def receive(path, event_id):
+    """The ticket itself is the durable effect. A duplicate also succeeds."""
+    _validate_id(event_id)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY NOT NULL)")
+        db.execute("INSERT INTO tickets VALUES (?) ON CONFLICT(id) DO NOTHING", (event_id,))
+    return True
+
+
+class WorkerBusy(Exception):
+    """Retry the review once the active batch or review finishes."""
+
+
+def pending_review(path):
+    with _exclusive(path), closing(sqlite3.connect(path)) as db:
+        return [row[0] for row in db.execute(
+            """SELECT id FROM outbox WHERE delivered = 0 AND next_attempt_at IS NULL
+               ORDER BY rowid"""
+        )]
+
+
+def confirm(path, event_id, receiver):
+    """Confirm a stopped delivery only after checking the operator-selected receiver."""
+    _validate_id(event_id)
+    with _exclusive(path), closing(sqlite3.connect(path)) as db, db:
+        uri = Path(receiver).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as dest:
+            if not dest.execute("SELECT 1 FROM tickets WHERE id = ?", (event_id,)).fetchone():
+                return False
+        changed = db.execute(
+            """UPDATE outbox SET delivered = 1, last_error = NULL
+               WHERE id = ? AND delivered = 0 AND next_attempt_at IS NULL""", (event_id,)
+        )
+        if changed.rowcount != 1:
+            return False
+        _log(db, event_id, "confirmed")
+        return True
 
 
 @dataclass(frozen=True)
@@ -84,6 +135,13 @@ def dispatch(path, send, *, max_attempts=3, base_delay=1, max_delay=60,
              idempotent=False, clock=time.time, jitter=random.random):
     """Skip overlapping runs. Report the first send error after the batch."""
     policy = _Policy(max_attempts, base_delay, max_delay, idempotent)
+    with _exclusive(path, skip_busy=True) as acquired:
+        if acquired:
+            _send_pending(path, send, policy, clock, jitter)
+
+
+@contextmanager
+def _exclusive(path, *, skip_busy=False):
     # Reserve a separate SQLite file so record() can still write during a send.
     lock_path = str(Path(path).resolve()) + ".dispatch.sqlite"
     with closing(sqlite3.connect(lock_path, timeout=0)) as lock:
@@ -91,9 +149,12 @@ def dispatch(path, send, *, max_attempts=3, base_delay=1, max_delay=60,
             lock.execute("BEGIN IMMEDIATE")
         except sqlite3.OperationalError as error:
             if error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
-                return
+                if skip_busy:
+                    yield False
+                    return
+                raise WorkerBusy() from error
             raise
-        _send_pending(path, send, policy, clock, jitter)
+        yield True
 
 
 def _send_pending(path, send, policy, clock, jitter):
@@ -120,6 +181,7 @@ def _send_pending(path, send, policy, clock, jitter):
                     """UPDATE outbox SET attempts = attempts + 1, last_error = 'unknown',
                        next_attempt_at = NULL WHERE id = ?""", (event_id,)
                 )
+                _log(db, event_id, "sending")
             kind = "unknown"
             try:
                 result = send(event_id)
@@ -137,6 +199,8 @@ def _send_pending(path, send, policy, clock, jitter):
                         "UPDATE outbox SET last_error = ?, next_attempt_at = ? WHERE id = ?",
                         (kind, due, event_id),
                     )
+                    prefix = "review_" if due is None else "retry_"
+                    _log(db, event_id, prefix + kind)
                 if first_error is None:
                     first_error = error
                 continue
@@ -145,5 +209,6 @@ def _send_pending(path, send, policy, clock, jitter):
                     "UPDATE outbox SET delivered = 1, last_error = NULL WHERE id = ?",
                     (event_id,),
                 )
+                _log(db, event_id, "delivered")
     if first_error is not None:
         raise first_error
