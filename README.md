@@ -106,4 +106,8 @@ O worker grava a tentativa antes de enviar. Se o processo parar nesse intervalo,
 
 Na v1.2, pare os workers, faça backup e rode `initialize(path)`. A atualização preserva as tentativas e os prazos. O histórico começa na v1.3. Mantenha o arquivo auxiliar `.dispatch.sqlite` enquanto o laboratório estiver em uso. Um despacho sobreposto retorna sem enviar.
 
-[test_review.py](test_review.py) cobre revisão, concorrência, migração e reentrega. Os testes em [test_lab.py](test_lab.py) e [test_retries.py](test_retries.py) cobrem transação, reentrega, concorrência entre processos, migração, interrupção e prazos. O [Webhook Lab](https://github.com/Yann-Xavier/webhook-lab) explora a recepção de eventos duplicados.
+[test_review.py](test_review.py) cobre revisão, concorrência, migração e reentrega. Os testes em [test_lab.py](test_lab.py) e [test_retries.py](test_retries.py) cobrem transação, reentrega, concorrência entre processos, migração, interrupção, queda real do processo e prazos. O [Webhook Lab](https://github.com/Yann-Xavier/webhook-lab) explora a recepção de eventos duplicados.
+
+## Dados e privacidade
+
+Use apenas dados sintéticos. O banco do emissor guarda o ID de cada evento, o número de tentativas, a categoria do último erro, o próximo prazo e, em `history`, cada ação com data e hora, sem payload e sem a mensagem das exceções. O banco do receptor usado por `receive()` guarda só os IDs em `tickets`. O histórico não tem retenção automática e cresce a cada tentativa. Os testes criam os bancos em pastas temporárias e as removem ao final. Para apagar os dados criados fora dos testes, pare os workers e remova o banco do emissor, o arquivo `.dispatch.sqlite` ao lado dele e o banco do receptor. Os arquivos `*.sqlite` e `*.sqlite3` estão no `.gitignore`.

@@ -6,7 +6,15 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
-from lab import dispatch, initialize, record
+from lab import dispatch, initialize, pending_review, record
+
+HERE = Path(__file__).resolve().parent
+
+
+def run_and_crash(code, *args):
+    """Run code in a new process that ends with os._exit, without cleanup."""
+    script = f"import os, sys\nsys.path.insert(0, {str(HERE)!r})\n{code}\nos._exit(1)\n"
+    subprocess.run([sys.executable, "-B", "-c", script, *map(str, args)], check=False, timeout=15)
 
 
 class OutboxTest(unittest.TestCase):
@@ -16,29 +24,60 @@ class OutboxTest(unittest.TestCase):
         self.path = Path(folder.name) / "lab.sqlite"
         initialize(self.path)
 
+    def outbox_row(self, event_id):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute(
+                "SELECT delivered, attempts, last_error, next_attempt_at "
+                "FROM outbox WHERE id = ?", (event_id,)
+            ).fetchone()
+
     def test_recovers_pending_event_after_restart(self):
-        record(self.path, "event-1")
+        # O processo grava o evento e morre antes de qualquer envio.
+        run_and_crash(
+            "from lab import record\nrecord(sys.argv[1], 'event-1')", self.path
+        )
         sent = []
         dispatch(self.path, sent.append)
         dispatch(self.path, sent.append)
         self.assertEqual(sent, ["event-1"])
 
+    def test_process_crash_after_send_is_not_resent(self):
+        # O processo envia e morre antes de registrar o resultado.
+        record(self.path, "event-1")
+        received = self.path.with_name("received.txt")
+        run_and_crash(
+            "from lab import dispatch\n"
+            "def send(event_id):\n"
+            "    with open(sys.argv[2], 'a') as received:\n"
+            "        received.write(event_id + '\\n')\n"
+            "    os._exit(1)\n"
+            "dispatch(sys.argv[1], send)",
+            self.path, received,
+        )
+        self.assertEqual(received.read_text().split(), ["event-1"])
+        # Resultado desconhecido e sem agendamento: nem idempotent=True reenvia.
+        self.assertEqual(self.outbox_row("event-1"), (0, 1, "unknown", None))
+        sent = []
+        dispatch(self.path, sent.append, idempotent=True)
+        self.assertEqual(sent, [])
+        self.assertEqual(pending_review(self.path), ["event-1"])
+
     def test_delivery_can_repeat_if_confirmation_is_lost(self):
         record(self.path, "event-1")
-        effects = set()
         attempts = []
 
         def receive(event_id):
             attempts.append(event_id)
-            effects.add(event_id)
             if len(attempts) == 1:
                 raise TimeoutError("resposta perdida após o recebimento")
 
         with self.assertRaises(TimeoutError):
             dispatch(self.path, receive, idempotent=True, clock=lambda: 0)
+        self.assertEqual(self.outbox_row("event-1")[:3], (0, 1, "unknown"))
         dispatch(self.path, receive, idempotent=True, clock=lambda: 2)
+        # O outbox não deduplica: o receptor recebe o mesmo ID duas vezes.
         self.assertEqual(attempts, ["event-1", "event-1"])
-        self.assertEqual(effects, {"event-1"})
+        self.assertEqual(self.outbox_row("event-1"), (1, 2, None, None))
 
     def test_invalid_ids_leave_both_tables_empty(self):
         for invalid in (None, "", "   ", 42):

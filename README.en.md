@@ -106,4 +106,8 @@ The worker records each attempt before sending. If it stops mid-attempt, the out
 
 To upgrade from v1.2, stop workers, back up the database and run `initialize(path)`. Existing attempts and deadlines survive the upgrade. History starts with v1.3. Keep the `.dispatch.sqlite` lock file in place during use. An overlapping dispatch returns without sending.
 
-[test_review.py](test_review.py) covers review, concurrency, migration and redelivery. [test_lab.py](test_lab.py) and [test_retries.py](test_retries.py) cover transactions, redelivery, cross-process locking, migration, interruption and retry timing. [Webhook Lab](https://github.com/Yann-Xavier/webhook-lab) explores duplicate events on the receiving side.
+[test_review.py](test_review.py) covers review, concurrency, migration and redelivery. [test_lab.py](test_lab.py) and [test_retries.py](test_retries.py) cover transactions, redelivery, cross-process locking, migration, interruption, real process crashes and retry timing. [Webhook Lab](https://github.com/Yann-Xavier/webhook-lab) explores duplicate events on the receiving side.
+
+## Data and privacy
+
+Use synthetic data only. The sender database stores each event ID, the attempt count, the last error category, the next due time and, in `history`, every action with a timestamp, with no payload and no exception message. The receiver database used by `receive()` stores only IDs in `tickets`. History has no automatic retention and grows with every attempt. Tests create databases in temporary folders and remove them afterwards. To remove data created outside the tests, stop the workers and delete the sender database, the `.dispatch.sqlite` file next to it and the receiver database. `*.sqlite` and `*.sqlite3` files are listed in `.gitignore`.
