@@ -24,11 +24,12 @@ class OutboxTest(unittest.TestCase):
         self.path = Path(folder.name) / "lab.sqlite"
         initialize(self.path)
 
-    def delivered(self, event_id):
+    def outbox_row(self, event_id):
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute(
-                "SELECT delivered FROM outbox WHERE id = ?", (event_id,)
-            ).fetchone()[0]
+                "SELECT delivered, attempts, last_error, next_attempt_at "
+                "FROM outbox WHERE id = ?", (event_id,)
+            ).fetchone()
 
     def test_recovers_pending_event_after_restart(self):
         # O processo grava o evento e morre antes de qualquer envio.
@@ -40,8 +41,8 @@ class OutboxTest(unittest.TestCase):
         dispatch(self.path, sent.append)
         self.assertEqual(sent, ["event-1"])
 
-    def test_resends_if_process_dies_after_send(self):
-        # O processo envia e morre antes de marcar a entrega como concluída.
+    def test_process_crash_after_send_is_not_resent(self):
+        # O processo envia e morre antes de registrar o resultado.
         record(self.path, "event-1")
         received = self.path.with_name("received.txt")
         run_and_crash(
@@ -54,14 +55,13 @@ class OutboxTest(unittest.TestCase):
             self.path, received,
         )
         self.assertEqual(received.read_text().split(), ["event-1"])
-        self.assertEqual(self.delivered("event-1"), 0)
-
+        # Resultado desconhecido e sem agendamento: nem idempotent=True reenvia.
+        self.assertEqual(self.outbox_row("event-1"), (0, 1, "unknown", None))
         sent = []
-        dispatch(self.path, sent.append)
-        self.assertEqual(sent, ["event-1"])
-        self.assertEqual(self.delivered("event-1"), 1)
+        dispatch(self.path, sent.append, idempotent=True)
+        self.assertEqual(sent, [])
 
-    def test_lost_confirmation_causes_second_delivery(self):
+    def test_delivery_can_repeat_if_confirmation_is_lost(self):
         record(self.path, "event-1")
         attempts = []
 
@@ -71,12 +71,12 @@ class OutboxTest(unittest.TestCase):
                 raise TimeoutError("resposta perdida após o recebimento")
 
         with self.assertRaises(TimeoutError):
-            dispatch(self.path, receive)
-        self.assertEqual(self.delivered("event-1"), 0)
-        dispatch(self.path, receive)
+            dispatch(self.path, receive, idempotent=True, clock=lambda: 0)
+        self.assertEqual(self.outbox_row("event-1")[:3], (0, 1, "unknown"))
+        dispatch(self.path, receive, idempotent=True, clock=lambda: 2)
         # O outbox não deduplica: o receptor recebe o mesmo ID duas vezes.
         self.assertEqual(attempts, ["event-1", "event-1"])
-        self.assertEqual(self.delivered("event-1"), 1)
+        self.assertEqual(self.outbox_row("event-1"), (1, 2, None, None))
 
     def test_invalid_ids_leave_both_tables_empty(self):
         for invalid in (None, "", "   ", 42):
@@ -86,12 +86,14 @@ class OutboxTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT * FROM events").fetchall(), [])
             self.assertEqual(db.execute("SELECT * FROM outbox").fetchall(), [])
 
-    def test_rejection_stays_pending_until_confirmed(self):
+    def test_invalid_acknowledgements_are_not_replayed(self):
         record(self.path, "A")
         with self.assertRaises(ValueError):
             dispatch(self.path, lambda _: False)
+        record(self.path, "B")
         with self.assertRaises(ValueError):
             dispatch(self.path, lambda _: "ok")
+        record(self.path, "C")
         confirmed = []
 
         def accept(event):
@@ -100,7 +102,11 @@ class OutboxTest(unittest.TestCase):
 
         dispatch(self.path, accept)
         dispatch(self.path, accept)
-        self.assertEqual(confirmed, ["A"])
+        self.assertEqual(confirmed, ["C"])
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute(
+                "SELECT id, delivered, last_error FROM outbox ORDER BY id"
+            ).fetchall(), [("A", 0, "invalid_ack"), ("B", 0, "invalid_ack"), ("C", 1, None)])
 
     def test_persistent_timeout_does_not_starve_later_events(self):
         record(self.path, "A")
@@ -112,14 +118,18 @@ class OutboxTest(unittest.TestCase):
             if event == "A":
                 raise TimeoutError("A unavailable")
 
-        for _ in range(3):
+        for tick in (0, 10, 20):
             with self.assertRaisesRegex(TimeoutError, "A unavailable"):
-                dispatch(self.path, receive)
+                dispatch(self.path, receive, idempotent=True, clock=lambda: tick)
         self.assertEqual(attempts.count("A"), 3)
         self.assertEqual(attempts.count("B"), 1)
         pending = []
         dispatch(self.path, pending.append)
-        self.assertEqual(pending, ["A"])
+        self.assertEqual(pending, [])
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute(
+                "SELECT id FROM outbox WHERE delivered = 0"
+            ).fetchall(), [("A",)])
 
     def test_overlapping_dispatch_cannot_send_the_same_event(self):
         record(self.path, "A")
