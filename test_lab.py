@@ -35,8 +35,8 @@ class OutboxTest(unittest.TestCase):
                 raise TimeoutError("resposta perdida após o recebimento")
 
         with self.assertRaises(TimeoutError):
-            dispatch(self.path, receive)
-        dispatch(self.path, receive)
+            dispatch(self.path, receive, idempotent=True, clock=lambda: 0)
+        dispatch(self.path, receive, idempotent=True, clock=lambda: 2)
         self.assertEqual(attempts, ["event-1", "event-1"])
         self.assertEqual(effects, {"event-1"})
 
@@ -48,12 +48,14 @@ class OutboxTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT * FROM events").fetchall(), [])
             self.assertEqual(db.execute("SELECT * FROM outbox").fetchall(), [])
 
-    def test_rejection_stays_pending_until_confirmed(self):
+    def test_invalid_acknowledgements_are_not_replayed(self):
         record(self.path, "A")
         with self.assertRaises(ValueError):
             dispatch(self.path, lambda _: False)
+        record(self.path, "B")
         with self.assertRaises(ValueError):
             dispatch(self.path, lambda _: "ok")
+        record(self.path, "C")
         confirmed = []
 
         def accept(event):
@@ -62,7 +64,11 @@ class OutboxTest(unittest.TestCase):
 
         dispatch(self.path, accept)
         dispatch(self.path, accept)
-        self.assertEqual(confirmed, ["A"])
+        self.assertEqual(confirmed, ["C"])
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute(
+                "SELECT id, delivered, last_error FROM outbox ORDER BY id"
+            ).fetchall(), [("A", 0, "invalid_ack"), ("B", 0, "invalid_ack"), ("C", 1, None)])
 
     def test_persistent_timeout_does_not_starve_later_events(self):
         record(self.path, "A")
@@ -74,14 +80,18 @@ class OutboxTest(unittest.TestCase):
             if event == "A":
                 raise TimeoutError("A unavailable")
 
-        for _ in range(3):
+        for tick in (0, 10, 20):
             with self.assertRaisesRegex(TimeoutError, "A unavailable"):
-                dispatch(self.path, receive)
+                dispatch(self.path, receive, idempotent=True, clock=lambda: tick)
         self.assertEqual(attempts.count("A"), 3)
         self.assertEqual(attempts.count("B"), 1)
         pending = []
         dispatch(self.path, pending.append)
-        self.assertEqual(pending, ["A"])
+        self.assertEqual(pending, [])
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute(
+                "SELECT id FROM outbox WHERE delivered = 0"
+            ).fetchall(), [("A",)])
 
     def test_overlapping_dispatch_cannot_send_the_same_event(self):
         record(self.path, "A")

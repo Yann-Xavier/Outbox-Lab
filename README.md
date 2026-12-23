@@ -1,46 +1,70 @@
-# Outbox Lab
+# Outbox Lab v1.2
 
-O banco confirmou a gravação do evento, mas o processo caiu antes de avisar o próximo sistema. Quando voltar, como ele vai saber o que ainda precisa enviar?
+[English](README.en.md)
 
-Este laboratório demonstra o padrão **Transactional Outbox** com Python e SQLite. O evento e a intenção de entrega são gravados na mesma transação. Depois, um worker consulta a outbox e marca cada entrega como concluída quando o envio retorna com sucesso.
-
-## Como funciona
-
-1. `record()` insere o evento em `events` e a entrega pendente em `outbox`. Se a segunda gravação falhar, a transação desfaz a primeira.
-2. `dispatch()` consulta as pendências no início da execução e tenta cada uma uma vez. Eventos novos ficam para a próxima chamada.
-3. O receptor confirma com `True` ou, por compatibilidade, com `None` (inclui funções sem retorno explícito). Qualquer outro retorno, inclusive `False`, gera `ValueError`. O adaptador deve lançar uma exceção quando o resultado for incerto.
-4. Se o receptor falhar, a entrega fica pendente. O worker continua com os eventos independentes, confirma cada sucesso separadamente e relança a primeira exceção ao final. Um erro do próprio banco interrompe a execução.
-
-## Mudanças na v1.1
-
-Use Python 3.11 ou superior e um banco em arquivo local. O ID deve ser uma string com pelo menos um caractere que não seja espaço em branco. Bancos existentes não são recriados. IDs inválidos antigos ficam pendentes para inspeção, sem envio.
-
-O worker reserva um arquivo SQLite auxiliar ao lado do banco, com sufixo `.dispatch.sqlite`. Se outro despacho já o reservou, a chamada concorrente retorna sem enviar. O fechamento da conexão libera a reserva, mesmo se o arquivo continuar no disco. Não remova o arquivo durante o uso. Todos os workers devem usar o mesmo caminho e ter permissão de escrita na pasta.
+O receptor abriu um chamado, mas a resposta se perdeu. Repetir o pedido pode abrir outro. Este laboratório usa Python e SQLite para mostrar quando vale tentar de novo e quando o resultado precisa ser investigado.
 
 ## Como executar
 
-Na pasta que contém `lab.py` e `test_lab.py`, rode o comando abaixo com Python 3. O projeto usa apenas a biblioteca padrão.
+Use Python 3.11 ou superior e um diretório local com permissão de escrita. Não há pacotes externos. Na raiz do projeto, execute `python -m unittest -v`.
 
-```bash
-python -m unittest -v
+`record()` grava o evento e a intenção de entrega na mesma transação. O ID deve ser uma string com pelo menos um caractere que não seja espaço em branco. Cada chamada a `dispatch()` tenta uma vez cada evento elegível no início do lote. Eventos independentes podem ser entregues fora de ordem. Ao final, o worker relança a primeira exceção de envio. Uma falha do próprio banco interrompe o lote.
+
+## Quando o envio se repete
+
+| Resultado de `send(event_id)` | O que o worker faz |
+| --- | --- |
+| `True` ou `None` | Confirma a entrega. Uma função sem retorno explícito também confirma. |
+| `TransientError` | Agenda nova tentativa se ainda houver saldo. Use apenas quando souber que a operação não teve efeito. |
+| `PermanentError` | Registra `permanent` e interrompe os envios desse evento. |
+| Outro retorno, inclusive `False` | Registra `invalid_ack`, interrompe os envios e sinaliza `ValueError`. |
+| Timeout ou outra exceção comum | Registra `unknown`. Só agenda se `idempotent=True` e ainda houver tentativas. |
+
+Por padrão, `max_attempts=3` inclui o primeiro envio. O intervalo começa com `base_delay=1` segundo e dobra até `max_delay=60` segundos. O atraso sorteado fica entre metade e o total desse intervalo. O prazo é contado a partir da falha. É preciso chamar `dispatch()` novamente. Não há temporizador em segundo plano.
+
+Use `idempotent=True` em cada execução somente se o receptor conseguir impedir efeitos repetidos para o mesmo ID. A opção não implementa essa proteção. O adaptador controla o timeout da chamada e deve lançar uma exceção se não puder confirmar o resultado.
+
+## Demonstração
+
+Salve o trecho como `demo.py` na raiz e execute `python demo.py`. O relógio simulado e o atraso máximo de cada intervalo tornam o resultado reproduzível.
+
+```python
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from lab import TransientError, dispatch, initialize, record
+
+def send(event):
+    if event == "A":
+        raise TransientError("busy")
+    return True
+
+with TemporaryDirectory() as folder:
+    path = Path(folder) / "demo.sqlite"
+    initialize(path)
+    record(path, "A")
+    record(path, "B")
+    for now in (100, 101, 104, 112):
+        try:
+            dispatch(path, send, base_delay=4, clock=lambda: now, jitter=lambda: 1)
+        except TransientError:
+            pass
+        with closing(sqlite3.connect(path)) as db:
+            print(now, db.execute(
+                "SELECT id, delivered, attempts, last_error, next_attempt_at "
+                "FROM outbox ORDER BY id"
+            ).fetchall())
 ```
 
-| Cenário | O que o teste verifica |
-| --- | --- |
-| Interrupção antes do envio | Uma nova conexão encontra o registro pendente no SQLite. Depois da confirmação, outro despacho não reenvia o evento. |
-| Confirmação perdida após o recebimento | O mesmo ID é enviado duas vezes. O receptor simulado registra um único efeito em memória. |
-| Falha ao gravar a outbox | O banco desfaz a gravação do evento. |
-| ID inválido | Nenhuma gravação nova. Um ID nulo legado não é enviado nem apagado. |
-| Retorno inválido | A entrega permanece pendente até uma confirmação válida. |
-| Timeout persistente de A | B é entregue uma vez enquanto A permanece pendente. |
-| Despachos sobrepostos | Um despacho reentrante ou em outro processo não reenvia A. O segundo processo ainda pode registrar B. |
+B é entregue uma vez no instante 100. A falha em 100, 104 e 112. Em 101 ainda é cedo para repetir. Depois da terceira tentativa, A permanece com `delivered=0` e `next_attempt_at=NULL`, sem novo envio agendado.
 
-## v1.1 in English
+## Atualização e limites
 
-Run `python -m unittest -v` with Python 3.11+ on a local filesystem. Use nonblank string IDs. The sender must return `True` or `None` on success and raise on uncertainty. Other results count as errors. Independent events proceed before the first delivery error is raised. A sibling `.dispatch.sqlite` file serializes dispatchers sharing the same path. Overlapping runs skip the batch. Lost acknowledgements can still cause repeat deliveries, so the receiver must deduplicate durably.
+Pare os workers antigos, faça uma cópia do banco e confira as pendências da v1.1 antes de retomar os envios. Execute `initialize(path)` antes do primeiro despacho. A migração mantém os registros e começa a contagem em zero porque a versão anterior não guardava tentativas. Pendências antigas ficam elegíveis imediatamente, mesmo quando a confirmação anterior pode ter se perdido. IDs inválidos antigos são preservados e recusados.
 
-## Escopo
+O worker grava a tentativa antes de enviar. Se o processo parar nesse intervalo, o evento fica com resultado desconhecido e sem agendamento. `last_error` guarda a categoria, sem a mensagem original. `next_attempt_at` usa segundos Unix. Para localizar pendências sem agendamento após o lote, consulte `SELECT id, attempts, last_error FROM outbox WHERE delivered = 0 AND next_attempt_at IS NULL`.
 
-O laboratório usa um único worker e simula o receptor com uma função local. A reentrega depende de uma nova chamada a `dispatch()`. Se o receptor aplicar o efeito e a confirmação se perder, a outbox pode reenviar o evento. Em produção, o receptor precisa registrar a deduplicação de forma durável e consistente com o efeito aplicado.
+O arquivo auxiliar `.dispatch.sqlite` impede dois despachos simultâneos no mesmo caminho local. Não o remova durante o uso. Uma execução sobreposta retorna sem enviar. O receptor é simulado. O laboratório não implementa reconciliação externa, revisão humana nem deduplicação durável no destino.
 
-O [Webhook Lab](https://github.com/Yann-Xavier/webhook-lab) explora o outro lado desse fluxo: como o receptor lida com a chegada repetida de um evento.
+Os testes em [test_lab.py](test_lab.py) e [test_retries.py](test_retries.py) cobrem transação, reentrega, concorrência entre processos, migração, interrupção e prazos. O [Webhook Lab](https://github.com/Yann-Xavier/webhook-lab) explora a recepção de eventos duplicados.
