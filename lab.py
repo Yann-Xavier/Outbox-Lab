@@ -2,6 +2,7 @@ import math
 import multiprocessing
 import random
 import sqlite3
+import struct
 import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -141,35 +142,71 @@ def _run_batch(path, send, options, completed):
     completed.value = True
 
 
-def supervise(path, send, *, timeout, **options):
-    """Run dispatch in a disposable process with a batch deadline in seconds."""
-    if type(timeout) not in (int, float) or not 0 < timeout < math.inf:
-        raise ValueError("timeout must be positive and finite")
+def _monitor(child, reader, timeout, idle_timeout):
+    start = time.monotonic()
+    total = start + timeout if timeout is not None else math.inf
+    idle = start + idle_timeout if idle_timeout is not None else math.inf
+    while True:
+        deadline = min(total, idle)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if idle_timeout is None:
+            child.join(remaining)
+            if child.exitcode is not None:
+                return
+            break
+        if not reader.poll(remaining):
+            break
+        try:
+            finished, = struct.unpack("d", reader.recv_bytes(8))
+        except EOFError:
+            child.join(max(0, deadline - time.monotonic()))
+            if child.exitcode is not None:
+                return
+            break
+        if finished >= deadline:
+            break
+        idle = finished + idle_timeout
+    limit = "batch" if total <= idle else "idle"
+    raise TimeoutError(f"{limit} deadline exceeded, check delivery state")
+
+
+def supervise(path, send, *, timeout=None, idle_timeout=None, **options):
+    """Limit total batch time and/or time between committed outcomes, in seconds."""
+    if timeout is None and idle_timeout is None:
+        raise ValueError("set timeout or idle_timeout")
+    # Keep waits within a signed 32-bit millisecond interval.
+    for value in (timeout, idle_timeout):
+        if value is not None and (type(value) not in (int, float) or not 0 < value <= 2_147_483):
+            raise ValueError("timeouts must be positive and at most 2147483 seconds")
     ctx = multiprocessing.get_context("spawn")
     # An adapter can exit with code zero before dispatch returns.
     completed = ctx.RawValue("b", False)
-    child = ctx.Process(target=_run_batch, args=(path, send, options, completed))
-    child.start()
-    try:
-        child.join(timeout)
-        if child.exitcode is None:
-            raise TimeoutError("batch deadline exceeded, check delivery state")
-        if child.exitcode != 0 or not completed.value:
-            raise RuntimeError(f"worker stopped before completion (exit {child.exitcode})")
-    finally:
-        if child.is_alive():
-            child.kill()
-        child.join()
-        child.close()
+    reader, writer = ctx.Pipe(duplex=False)
+    with reader, writer:
+        options["_progress"] = writer if idle_timeout is not None else None
+        child = ctx.Process(target=_run_batch, args=(path, send, options, completed))
+        child.start()
+        try:
+            writer.close()
+            _monitor(child, reader, timeout, idle_timeout)
+            if child.exitcode != 0 or not completed.value:
+                raise RuntimeError(f"worker stopped before completion (exit {child.exitcode})")
+        finally:
+            if child.is_alive():
+                child.kill()
+            child.join()
+            child.close()
 
 
 def dispatch(path, send, *, max_attempts=3, base_delay=1, max_delay=60,
-             idempotent=False, clock=time.time, jitter=random.random):
+             idempotent=False, clock=time.time, jitter=random.random, _progress=None):
     """Skip overlapping runs. Report the first send error after the batch."""
     policy = _Policy(max_attempts, base_delay, max_delay, idempotent)
     with _exclusive(path, skip_busy=True) as acquired:
         if acquired:
-            _send_pending(path, send, policy, clock, jitter)
+            _send_pending(path, send, policy, clock, jitter, _progress)
 
 
 @contextmanager
@@ -189,7 +226,7 @@ def _exclusive(path, *, skip_busy=False):
         yield True
 
 
-def _send_pending(path, send, policy, clock, jitter):
+def _send_pending(path, send, policy, clock, jitter, progress):
     first_error = None
     with closing(sqlite3.connect(path)) as db:
         pending = db.execute(
@@ -235,12 +272,15 @@ def _send_pending(path, send, policy, clock, jitter):
                     _log(db, event_id, prefix + kind)
                 if first_error is None:
                     first_error = error
-                continue
-            with db:
-                db.execute(
-                    "UPDATE outbox SET delivered = 1, last_error = NULL WHERE id = ?",
-                    (event_id,),
-                )
-                _log(db, event_id, "delivered")
+            else:
+                with db:
+                    db.execute(
+                        "UPDATE outbox SET delivered = 1, last_error = NULL WHERE id = ?",
+                        (event_id,),
+                    )
+                    _log(db, event_id, "delivered")
+            # Only a committed outcome advances the watchdog.
+            if progress is not None:
+                progress.send_bytes(struct.pack("d", time.monotonic()))
     if first_error is not None:
         raise first_error

@@ -1,4 +1,4 @@
-# Outbox Lab v1.4
+# Outbox Lab v1.5
 
 [Português](README.md)
 
@@ -100,7 +100,7 @@ Run `SELECT event_id, attempt, action, created_at FROM history ORDER BY rowid`. 
 
 ## What if the worker stops halfway through a batch?
 
-In v1.4, `dispatch()` still has no deadline of its own. A stalled send holds the lock while the process stays alive. To limit the wait, run the batch with `supervise()`. The supervisor starts a separate process. If the deadline expires, it kills the child, waits for it to exit and raises `TimeoutError`.
+`dispatch()` has no deadline of its own. A stalled send holds the lock while the process stays alive. To limit the wait, run the batch with `supervise()`. The supervisor starts a separate process. If the deadline expires, it kills the child, waits for it to exit and raises `TimeoutError`.
 
 Run `python -m unittest -v test_supervisor` from the project root. The tests simulate a crash and a stalled send after the receiver saves B but before the worker records the acknowledgment.
 
@@ -135,7 +135,17 @@ The deadline in seconds starts after `start()` and covers the entire batch, incl
 
 A send failure reported by the child or an early exit raises `RuntimeError` in the supervisor. Check the database for pending work. The deadline cannot cancel a remote operation. Set timeouts in the adapter as well. Supervision covers only the direct child and depends on the supervisor staying alive and the operating system terminating the child.
 
-Upgrading from v1.3 requires no schema changes. See the [supervisor tests](test_supervisor.py).
+## Slow batch or stalled send?
+
+In the [supervisor tests](test_supervisor.py), eight half-second sends take at least four seconds. With `idle_timeout=3`, the batch finishes. With the same idle limit, if the second send stalls after saving the ticket, the supervisor stops the worker even while another thread emits heartbeats. B stays under review. Only C is sent on restart.
+
+To try both limits together, replace the call above with `supervise(src, partial(receive, dst), timeout=15, idle_timeout=3)`.
+
+- `timeout` caps the entire batch. `idle_timeout` measures time since startup or the last committed outcome. Whichever expires first stops the process.
+- The supervisor uses a monotonic clock. Committing a delivery or failure resets the idle timer. Starting a send does not. The child still reports handled errors at the end of the batch.
+- A single slow send can exceed the limit even when it is working. Allow enough time for child startup and the slowest expected attempt.
+
+Supply at least one positive limit of up to 2,147,483 seconds. Versions 1.3 and 1.4 use the same database schema as 1.5.
 
 ## Upgrade and limits
 

@@ -1,4 +1,4 @@
-# Outbox Lab v1.4
+# Outbox Lab v1.5
 
 [English](README.en.md)
 
@@ -100,7 +100,7 @@ Consulte `SELECT event_id, attempt, action, created_at FROM history ORDER BY row
 
 ## O que acontece se o worker parar no meio do lote?
 
-A v1.4 mantém `dispatch()` sem prazo próprio. Se o envio ficar preso, o processo mantém a trava. Para limitar a espera, rode o lote com `supervise()`. O supervisor inicia um processo separado. Se o prazo vencer, ele encerra o filho, aguarda sua saída e sinaliza `TimeoutError`.
+`dispatch()` não tem prazo próprio. Se o envio ficar preso, o processo mantém a trava. Para limitar a espera, rode o lote com `supervise()`. O supervisor inicia um processo separado. Se o prazo vencer, ele encerra o filho, aguarda sua saída e sinaliza `TimeoutError`.
 
 Execute `python -m unittest -v test_supervisor` na raiz. Os testes simulam a queda e a espera sem resposta depois que o destino grava B, antes da confirmação.
 
@@ -135,7 +135,17 @@ O prazo em segundos começa após `start()` e vale para o lote inteiro, inclusiv
 
 Uma falha de envio relatada pelo filho ou uma saída prematura gera `RuntimeError` no supervisor. Consulte o banco para identificar o que ficou pendente. O prazo não cancela uma operação remota. Configure também o timeout do adaptador. A supervisão cobre apenas o filho direto e depende de o supervisor permanecer ativo e de o sistema operacional encerrar o filho.
 
-A atualização da v1.3 dispensa mudanças no banco. Veja os [testes de supervisão](test_supervisor.py).
+## Lote lento ou envio travado?
+
+Nos [testes de supervisão](test_supervisor.py), oito envios de meio segundo levam pelo menos quatro segundos. Com `idle_timeout=3`, o lote termina. Com o mesmo limite de inatividade, se o segundo envio travar após gravar o chamado, o supervisor interrompe o worker mesmo com outra thread emitindo sinais de vida. B fica em revisão. Na retomada, só C é enviado.
+
+Para experimentar os dois limites juntos, substitua a chamada no exemplo acima por `supervise(src, partial(receive, dst), timeout=15, idle_timeout=3)`.
+
+- `timeout` limita o lote inteiro. `idle_timeout` mede o tempo desde a partida ou o último resultado gravado. O primeiro prazo a vencer encerra o processo.
+- O relógio é monotônico. Gravar uma entrega ou uma falha renova o prazo de inatividade. Iniciar um envio não o renova. Se houver falhas tratadas, o filho ainda informa o erro ao fim do lote.
+- Um único envio lento pode ultrapassar o limite mesmo funcionando. Inclua margem para a inicialização do filho e para a tentativa mais demorada.
+
+Informe pelo menos um prazo positivo de até 2.147.483 segundos. As versões 1.3 e 1.4 usam o mesmo esquema de banco da 1.5.
 
 ## Atualização e limites
 

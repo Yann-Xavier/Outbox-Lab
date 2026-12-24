@@ -1,12 +1,13 @@
 import multiprocessing
 import os
 import sqlite3
+import time
 import unittest
 from contextlib import closing
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Thread
 
 import lab
 
@@ -22,6 +23,27 @@ def interrupted(dest, mode, key):
             raise TimeoutError("private detail")
         if not Event().wait(30):
             raise AssertionError("supervisor did not stop the worker")
+
+
+def slow(dest, key):
+    time.sleep(0.5)
+    lab.receive(dest, key)
+
+
+def slow_failure(key):
+    time.sleep(0.5)
+    raise lab.PermanentError("private detail")
+
+
+def heartbeat(dest, key):
+    if key == "B":
+        def pulse():
+            with open(str(dest) + ".pulse", "ab", buffering=0) as log:
+                while True:
+                    log.write(b".")
+                    time.sleep(0.1)
+        Thread(target=pulse, daemon=True).start()
+    interrupted(dest, "hang", key)
 
 
 def pause(pipe, key):
@@ -97,6 +119,38 @@ class SupervisorTests(unittest.TestCase):
             lab.supervise(self.src, partial(interrupted, self.dst, "hang"), timeout=5)
         self.check_recovery()
 
+    def test_progress_keeps_long_batch_alive(self):
+        for key in "DEFGH":
+            lab.record(self.src, key)
+        lab.supervise(self.src, partial(slow, self.dst), idle_timeout=3)
+        with closing(sqlite3.connect(self.dst)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM tickets").fetchone(), (8,))
+        lab.dispatch(self.src, self.fail)
+
+    def test_heartbeat_does_not_hide_stalled_send(self):
+        with self.assertRaisesRegex(TimeoutError, "idle"):
+            lab.supervise(self.src, partial(heartbeat, self.dst), idle_timeout=3, timeout=12)
+        self.assertGreater(Path(str(self.dst) + ".pulse").stat().st_size, 1)
+        self.check_recovery()
+
+    def test_progress_cannot_extend_total_limit(self):
+        for key in "DEFGH":
+            lab.record(self.src, key)
+        with self.assertRaisesRegex(TimeoutError, "batch"):
+            lab.supervise(self.src, partial(slow, self.dst), timeout=3, idle_timeout=5)
+
+    def test_committed_failures_are_progress_but_not_success(self):
+        for key in "DEFGH":
+            lab.record(self.src, key)
+        with self.assertRaisesRegex(RuntimeError, "exit 1"):
+            lab.supervise(self.src, slow_failure, idle_timeout=3)
+        self.assertEqual(lab.pending_review(self.src), list("ABCDEFGH"))
+
+    def test_invalid_idle_limit(self):
+        for value in (0, -1, True, "5", float("nan"), float("inf"), None, 10**400):
+            with self.assertRaises(ValueError):
+                lab.supervise(self.src, print, idle_timeout=value)
+
     def test_success(self):
         lab.supervise(self.src, partial(lab.receive, self.dst), timeout=15)
         with closing(sqlite3.connect(self.dst)) as db:
@@ -111,7 +165,7 @@ class SupervisorTests(unittest.TestCase):
         lab.dispatch(self.src, self.fail)
 
     def test_invalid_deadline(self):
-        for value in (0, -1, True, "5", float("nan"), float("inf")):
+        for value in (0, -1, True, "5", float("nan"), float("inf"), 10**400):
             with self.assertRaises(ValueError):
                 lab.supervise(self.src, print, timeout=value)
         sent = []
