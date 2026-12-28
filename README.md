@@ -1,4 +1,4 @@
-# Outbox Lab v1.5
+# Outbox Lab v1.6
 
 [English](README.en.md)
 
@@ -97,6 +97,30 @@ A primeira linha mostra `[] ['A']`. O worker não chamou o receptor e A continua
 Use um banco de destino confiável por integração e IDs únicos que nunca sejam reutilizados. O operador escolhe o arquivo. O laboratório não autentica o operador nem verifica se ele escolheu o destino certo. Em `receive()`, a própria linha em `tickets` representa o chamado. A chave primária evita duplicatas mesmo após reabrir o arquivo. Essa proteção não abrange efeitos em APIs externas.
 
 Consulte `SELECT event_id, attempt, action, created_at FROM history ORDER BY rowid`. Cada alteração e seu registro compartilham uma transação. Se o processo cair durante o envio, o último registro pode ser `sending`. Guarde apenas IDs fictícios e proteja os arquivos locais.
+
+## A confirmação entrou na fila?
+
+Se `confirm()` lançar `WorkerBusy`, a tentativa de revisão foi recusada. Nada ficou na fila. O lote ou outra revisão pode estar usando a trava. Consulte o banco do emissor antes de tentar outra vez.
+
+```sh
+python lab.py sender.sqlite
+```
+
+Substitua `sender.sqlite` pelo caminho do banco que você já inicializou. Em Python, use `review_status(src)`. O comando imprime o mesmo resultado em JSON.
+
+| Campo | Como interpretar |
+| --- | --- |
+| `busy` | Indica se a trava estava ocupada no momento da consulta. Não identifica quem a detinha. |
+| `pending_review` | Com a trava ocupada, vale `null`. Com a trava livre, mostra os IDs em revisão. Uma lista vazia indica que não havia pendências para revisar. |
+| `last_progress` | Último resultado de envio gravado no emissor, com ID, tentativa, ação e horário UTC. Vale `null` se ainda não houver resultado. |
+
+No [teste com dois processos](test_supervisor.py), A termina e B fica preso durante o envio. A consulta mostra `busy=true`, `pending_review=null` e A como último progresso. Depois que o processo termina à força, B aparece em revisão. Na retomada, o worker envia apenas C.
+
+Se a trava estiver livre e o ID continuar na lista, tente `confirm(src, event_id, dst)` com o receptor correto. A trava pode voltar a ficar ocupada entre as chamadas. Nesse caso, consulte de novo. A consulta não autoriza reenvio.
+
+O último resultado pode pertencer a um lote anterior. Entregas e falhas gravadas contam como progresso. Iniciar um envio, registrar um evento ou confirmar manualmente não altera esse indicador.
+
+A consulta abre o emissor somente para leitura e tenta reservar a trava auxiliar apenas ao abrir o snapshot. O arquivo auxiliar exige permissão de escrita. Isso pode criar o arquivo de trava e fazer um despacho simultâneo pular a execução. Consulte sob demanda. Se um despacho pular a execução, o próximo poderá processar os eventos elegíveis. A v1.6 mantém o esquema da v1.5.
 
 ## O que acontece se o worker parar no meio do lote?
 

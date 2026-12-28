@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import subprocess
 import sys
@@ -80,7 +81,7 @@ class ReviewTests(unittest.TestCase):
             worker = pool.submit(lab.dispatch, self.path, send)
             try:
                 self.assertTrue(started.wait(10))
-                with self.assertRaises(lab.WorkerBusy):
+                with self.assertRaisesRegex(lab.WorkerBusy, "not queued"):
                     lab.confirm(self.path, "A", self.dest)
                 with self.assertRaises(lab.WorkerBusy):
                     lab.pending_review(self.path)
@@ -91,6 +92,51 @@ class ReviewTests(unittest.TestCase):
         self.assertTrue(lab.confirm(self.path, "A", self.dest))
         lab.dispatch(self.path, self.fail)
         self.assertEqual(self.rows("SELECT count(*) FROM tickets", self.dest), [(1,)])
+
+    def test_status_cli(self):
+        command = [sys.executable, "-B", lab.__file__]
+        result = subprocess.run([*command, str(self.path)], capture_output=True,
+                                text=True, check=True, timeout=10)
+        self.assertEqual(json.loads(result.stdout), lab.review_status(self.path))
+        failure = subprocess.run([*command, str(self.dest)], capture_output=True,
+                                 text=True, timeout=10)
+        self.assertNotEqual(failure.returncode, 0)
+        self.assertNotIn("Traceback", failure.stderr)
+        self.assertFalse(self.dest.exists())
+
+    def test_status_does_not_create_missing_sender(self):
+        missing = self.path.with_name("missing.sqlite")
+        with self.assertRaises(sqlite3.OperationalError):
+            lab.review_status(missing)
+        self.assertFalse(missing.exists())
+
+    def test_status_during_another_review(self):
+        with self.assertRaises(TimeoutError):
+            lab.dispatch(self.path, self.lost)
+        before = self.rows("SELECT * FROM history")
+        with lab._exclusive(self.path):
+            state = lab.review_status(self.path)
+            self.assertTrue(state["busy"])
+            self.assertIsNone(state["pending_review"])
+            self.assertEqual(state["last_progress"]["action"], "review_unknown")
+            with self.assertRaisesRegex(lab.WorkerBusy, "not queued"):
+                lab.confirm(self.path, "A", self.dest)
+        self.assertEqual(before, self.rows("SELECT * FROM history"))
+        self.assertEqual(lab.review_status(self.path)["pending_review"], ["A"])
+        self.assertTrue(lab.confirm(self.path, "A", self.dest))
+        after = lab.review_status(self.path)
+        self.assertEqual(after["pending_review"], [])
+        self.assertEqual(after["last_progress"], state["last_progress"])
+
+    def test_status_counts_retry_not_new_records_as_progress(self):
+        with self.assertRaises(TimeoutError):
+            lab.dispatch(self.path, self.lost, idempotent=True)
+        lab.record(self.path, "B")
+        state = lab.review_status(self.path)
+        self.assertFalse(state["busy"])
+        self.assertEqual(state["pending_review"], [])
+        self.assertEqual(state["last_progress"]["action"], "retry_unknown")
+        self.assertNotIn("private detail", str(state))
 
     def test_invalid_id(self):
         with self.assertRaises(ValueError):

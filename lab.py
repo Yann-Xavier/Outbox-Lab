@@ -73,12 +73,36 @@ class WorkerBusy(Exception):
     """Retry the review once the active batch or review finishes."""
 
 
+def _pending_ids(db):
+    return [row[0] for row in db.execute(
+        """SELECT id FROM outbox WHERE delivered = 0 AND next_attempt_at IS NULL
+           ORDER BY rowid"""
+    )]
+
+
 def pending_review(path):
     with _exclusive(path), closing(sqlite3.connect(path)) as db:
-        return [row[0] for row in db.execute(
-            """SELECT id FROM outbox WHERE delivered = 0 AND next_attempt_at IS NULL
-               ORDER BY rowid"""
-        )]
+        return _pending_ids(db)
+
+
+def review_status(path):
+    """Snapshot of review availability and the sender's last committed outcome."""
+    uri = Path(path).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        with _exclusive(path, skip_busy=True) as free:
+            # Pin the SQLite snapshot before releasing the sidecar for dispatch.
+            db.execute("BEGIN")
+            db.execute("SELECT rowid FROM outbox LIMIT 1").fetchone()
+        # A send in flight already looks like an unscheduled delivery.
+        pending = _pending_ids(db) if free else None
+        progress = db.execute(
+            """SELECT event_id, attempt, action, created_at FROM history
+               WHERE action = 'delivered' OR action GLOB 'retry_*' OR action GLOB 'review_*'
+               ORDER BY rowid DESC LIMIT 1"""
+        ).fetchone()
+        return {"busy": not free, "pending_review": pending,
+                "last_progress": dict(progress) if progress is not None else None}
 
 
 def confirm(path, event_id, receiver):
@@ -221,7 +245,10 @@ def _exclusive(path, *, skip_busy=False):
                 if skip_busy:
                     yield False
                     return
-                raise WorkerBusy() from error
+                raise WorkerBusy(
+                    "Review unavailable. Request not queued. Check review_status() "
+                    "and retry once the lock is free."
+                ) from error
             raise
         yield True
 
@@ -284,3 +311,16 @@ def _send_pending(path, send, policy, clock, jitter, progress):
                 progress.send_bytes(struct.pack("d", time.monotonic()))
     if first_error is not None:
         raise first_error
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(description="Inspect a local Outbox Lab sender.")
+    parser.add_argument("sender", type=Path)
+    args = parser.parse_args()
+    try:
+        print(json.dumps(review_status(args.sender), indent=2))
+    except sqlite3.Error:
+        parser.error("Cannot read sender status. Check the path, schema and permissions.")

@@ -46,6 +46,11 @@ def heartbeat(dest, key):
     interrupted(dest, "hang", key)
 
 
+def pause_after_first(pipe, key):
+    if key == "B":
+        pause(pipe, key)
+
+
 def pause(pipe, key):
     pipe.send(key)
     Event().wait()
@@ -81,6 +86,38 @@ class SupervisorTests(unittest.TestCase):
                 child.join(10)
                 child.close()
         self.assertEqual(lab.pending_review(self.src), ["A"])
+
+    def test_status_before_during_and_after_crash(self):
+        self.assertEqual(lab.review_status(self.src),
+                         {"busy": False, "pending_review": [], "last_progress": None})
+        ctx = multiprocessing.get_context("spawn")
+        reader, writer = ctx.Pipe(duplex=False)
+        with reader, writer:
+            child = ctx.Process(target=lab.dispatch,
+                                args=(self.src, partial(pause_after_first, writer)))
+            child.start()
+            try:
+                self.assertTrue(reader.poll(15))
+                self.assertEqual(reader.recv(), "B")
+                state = lab.review_status(self.src)
+                self.assertTrue(state["busy"])
+                self.assertIsNone(state["pending_review"])
+                progress = state["last_progress"]
+                self.assertEqual(progress["event_id"], "A")
+                self.assertEqual(progress["action"], "delivered")
+                self.assertEqual(progress["attempt"], 1)
+                self.assertTrue(progress["created_at"])
+                with self.assertRaisesRegex(lab.WorkerBusy, "not queued"):
+                    lab.confirm(self.src, "B", self.dst)
+            finally:
+                child.kill()
+                child.join(10)
+                child.close()
+        self.assertEqual(lab.review_status(self.src),
+                         {"busy": False, "pending_review": ["B"], "last_progress": progress})
+        sent = []
+        lab.dispatch(self.src, sent.append)
+        self.assertEqual(sent, ["C"])
 
     def check_recovery(self):
         with closing(sqlite3.connect(self.src)) as db:

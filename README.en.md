@@ -1,4 +1,4 @@
-# Outbox Lab v1.5
+# Outbox Lab v1.6
 
 [Português](README.md)
 
@@ -97,6 +97,30 @@ The first line shows `[] ['A']`. The worker made no calls and A still needs revi
 Use a trusted destination database per integration and never reuse event IDs. The operator selects the file. The lab does not authenticate the operator or verify that they selected the right destination. In `receive()`, the row in `tickets` is the ticket. Its primary key prevents duplicates even after reopening the file. This guarantee does not extend to external API calls.
 
 Run `SELECT event_id, attempt, action, created_at FROM history ORDER BY rowid`. Each change and its history entry share a transaction. A crash during delivery can leave `sending` as the last entry. Use synthetic IDs and protect local files.
+
+## Was the confirmation queued?
+
+If `confirm()` raises `WorkerBusy`, the review request was rejected. Nothing was queued. A batch or another review may hold the lock. Check the sender before trying again.
+
+```sh
+python lab.py sender.sqlite
+```
+
+Replace `sender.sqlite` with the path to an initialized sender database. In Python, call `review_status(src)`. The command prints the same result as JSON.
+
+| Field | How to interpret it |
+| --- | --- |
+| `busy` | Indicates whether the lock was busy at the time of the check. It does not identify the holder. |
+| `pending_review` | Returns `null` while busy. When the lock is free, it lists IDs awaiting review. An empty list means there was nothing to review. |
+| `last_progress` | The last send outcome committed by the sender, with ID, attempt, action and UTC timestamp. Returns `null` if no outcome exists yet. |
+
+In the [two-process test](test_supervisor.py), A finishes and B stalls during the send. The snapshot shows `busy=true`, `pending_review=null` and A as the last progress. After the test kills the process, B appears in review. On restart, the worker sends only C.
+
+If the lock is free and the ID is still listed, try `confirm(src, event_id, dst)` with the correct receiver. Another operation can acquire the lock between calls. If that happens, check again. The snapshot never authorizes a resend.
+
+The last outcome may come from an earlier batch. Committed deliveries and failures count as progress. Starting a send, recording an event or confirming manually does not update this field.
+
+The check opens the sender read-only and tries to reserve the sidecar lock only to establish the snapshot. The sidecar requires write access. This can create the lock file and cause a concurrent dispatch to skip a run. Check on demand. A later dispatch can process eligible events after a skipped run. Version 1.6 keeps the v1.5 schema.
 
 ## What if the worker stops halfway through a batch?
 
